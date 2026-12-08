@@ -18,6 +18,9 @@ import {
 import { resolveTerminalWorkerDispatch } from './terminal-worker-dispatch'
 import { observeWorker } from './worker-presence-report'
 import { terminalRequestError } from './terminal-request-error'
+import { WorkerBackgroundDeadlines } from './worker-background-deadline'
+import { observeBackgroundWaitRest } from './worker-background-deadline-helpers'
+import type { SilenceSleepSubscription } from './worker-command-deadline-policy'
 import {
   failedLeadTurnFence,
   type WorkerTurnStopDispatch,
@@ -47,8 +50,13 @@ export class WorkerBackgroundWaits {
   /** What each waiting pane's background tasks run, for the wake that names them. */
   private readonly waitCommands = new Map<string, string[]>()
   private readonly fallbacks: ChatWorkerBackgroundFallbacks
+  private readonly deadlines: WorkerBackgroundDeadlines
 
-  constructor(private readonly deps: WorkerBackgroundWaitsDeps) {
+  constructor(
+    private readonly deps: WorkerBackgroundWaitsDeps,
+    now: () => number = Date.now,
+    subscribePower?: SilenceSleepSubscription
+  ) {
     this.fallbacks = new ChatWorkerBackgroundFallbacks({
       ...deps,
       workersOf: (paneKey, row) => this.workersOf(paneKey, row),
@@ -56,7 +64,16 @@ export class WorkerBackgroundWaits {
         this.wakeOrReportChatFinish(paneKey, row, wait, userStopped),
       reportChatFinish: (paneKey, since) => this.reportChatFinish(paneKey, since)
     })
+    this.deadlines = new WorkerBackgroundDeadlines(
+      { ...deps, workersOf: (paneKey, row) => this.workersOf(paneKey, row) },
+      now,
+      subscribePower
+    )
     deps.bindPendingFallback?.((paneKey) => this.hasPendingFallback(paneKey))
+  }
+
+  dispose(): void {
+    this.deadlines.dispose()
   }
 
   /** True while `paneKey` is still idle on the exact turn end whose fallback wake is pending. */
@@ -79,6 +96,7 @@ export class WorkerBackgroundWaits {
       this.failedSince.delete(change.paneKey)
       this.waitCommands.delete(change.paneKey)
       this.fallbacks.cancel(change.paneKey)
+      this.deadlines.clear(change.paneKey)
       console.warn('[orchestration] observing a worker background wait failed', error)
     }
   }
@@ -112,6 +130,11 @@ export class WorkerBackgroundWaits {
       if (recorded.commands?.length) {
         this.waitCommands.set(recorded.paneKey, recorded.commands)
       }
+      this.deadlines.arm(
+        recorded.paneKey,
+        { ...recorded, commands: recorded.commands ?? [] },
+        row?.agentType
+      )
     }
   }
 
@@ -171,29 +194,18 @@ export class WorkerBackgroundWaits {
       }
       const workers = this.workersOf(paneKey, row)
       // Seen again until a worker is found: a first sighting before its Dispatch resolves still counts.
+      let originSince = wait.since
       if (workers.length > 0) {
         this.waitingSince.set(paneKey, wait.since)
         this.waitCommands.set(paneKey, wait.commands)
+        originSince = this.deadlines.arm(
+          paneKey,
+          { since: wait.since, commands: wait.commands },
+          row?.agentType
+        )
       }
       for (const worker of workers) {
-        observeWorker(
-          worker.db,
-          worker.target,
-          {
-            presence: 'at-rest',
-            // The turn end names the wait: a restart that remints the process id is the same wait.
-            fence: `background:${wait.since}`,
-            legacyStopKey: `${paneKey}:background:${wait.since}`,
-            rest: {
-              from: worker.from,
-              reason: 'background-wait',
-              backgroundWait: { ...wait, paneKey, ...(row?.structuredHost ? { chat: true } : {}) },
-              lastOutput: row?.lastAssistantMessage,
-              turnStartedAt: row?.turnStartedAt
-            }
-          },
-          this.deps
-        )
+        observeBackgroundWaitRest(worker, paneKey, wait, originSince, row, this.deps)
       }
       return
     }
@@ -207,16 +219,20 @@ export class WorkerBackgroundWaits {
     // A chat whose tasks ended without waking it is idle now: its held finish is reported after the
     // quiet period a finish gets, unless the wake turn starts by then.
     if (row?.structuredHost && row.state === 'done') {
+      this.deadlines.clear(paneKey)
       this.fallbacks.handleChatWaitEnded(paneKey, row, { since, commands })
       return
     }
-    // Its lead took a turn again (a finished task woke it, or mail did): the wait is over. A rest,
-    // a prompt or an exit is the other edges' own news.
+    // Its lead took a turn again (a finished task woke it, or a deadline wake did): pause the timer
+    // while retaining wait lineage in case the worker checks in and keeps waiting on the same command.
     if (row?.state === 'working' && row.mainAgent?.state !== 'done') {
+      this.deadlines.suspendForLeadTurn(paneKey)
       for (const worker of this.workersOf(paneKey, row)) {
         observeWorker(worker.db, worker.target, { presence: 'working' }, this.deps)
       }
+      return
     }
+    this.deadlines.clear(paneKey)
   }
 
   private wakeOrReportChatFinish(
